@@ -1,6 +1,6 @@
 ---
 name: rivshub-release
-description: Upgrade or downgrade a remote Enrigin (ECU) Debian/Ubuntu machine to a specified RivsHub release version — the rivs-sdk all-in-one container image and/or the rivs-driver ECU driver. Use when asked to install, upgrade, downgrade, roll back, or verify the Enrigin SDK/driver on a machine reachable by IP. The skill discovers the machine environment, installs the rivshub CLI if missing, registers automatically by detecting the accelerator (no customer account needed), resolves the requested release against the published version catalog, applies it (including downgrades), and verifies the result end to end.
+description: Upgrade or downgrade a remote Enrigin (ECU) Debian/Ubuntu machine to a specified RivsHub release version — the rivs-sdk all-in-one container image and/or the rivs-driver ECU driver. Also stages an offline bundle on an internet-connected machine (fetch) and installs it on a machine with no network (import), so customers do not need the website or an account. Use when asked to install, upgrade, downgrade, roll back, verify, download, or offline-install the Enrigin SDK/driver on a machine reachable by IP. The skill discovers the machine environment, installs the rivshub CLI if missing, registers automatically by detecting the accelerator (no customer account needed), resolves the requested release against the published version catalog, applies it (including downgrades), and verifies the result end to end.
 license: MIT
 ---
 
@@ -24,11 +24,13 @@ Public entry point: <https://rivshub.enrigin.com.cn/download> (`install.sh`, des
 
 ## Prerequisites
 
-- Controller: `python3`, `ssh` and, for password auth, `sshpass`.
+- Controller: `python3`, `ssh` and, for password auth, `sshpass` (not needed with
+  `--host local`).
 - Target: Linux with a Debian-family userland (`dpkg` + `apt-get`; Ubuntu/Debian/UOS/Kylin
   are accepted, others proceed with a warning), x86_64 or aarch64, an Enrigin accelerator,
   `curl`, `sudo` (if not root), `docker` (for `rivs-sdk`; the user must be in the `docker` group).
-- Target must reach `https://rivshub.enrigin.com.cn`.
+- Online modes need `https://rivshub.enrigin.com.cn` from the target (or from the
+  staging machine for `fetch`). `import` needs no network and no accelerator.
 
 Pass the SSH password through `RIVSHUB_SSH_PASSWORD` (preferred) or `--password-file`.
 Use `--identity` when key auth works. For drivers, also provide the sudo password
@@ -51,6 +53,11 @@ This prints: OS/arch/kernel, accelerator count, rivshub/docker presence, current
 versions, whether the target version is installable here (compat/blockers/requires),
 the download size, free disk, and the exact action. It installs the CLI only if it is
 missing (still read-only w.r.t. the release). Show the plan to the user.
+
+Omit `--version` to install the **newest published version**. The skill computes
+this from the live version list at run time (1.0.6.0-v1 at the time of writing), so
+a newly published release becomes the default without a code change. Do not rely on
+the catalog's `recommended` flag: it can lag behind and select an older release.
 
 ### 2. Apply
 
@@ -88,6 +95,86 @@ machine reboots.
 
 `--mode all` chains discover → install CLI → check → plan → apply → verify.
 Use `--json-out report.json` for a machine-readable report.
+
+## Offline staging (target has no internet)
+
+The build server needs network + an Enrigin card + docker. The target needs neither
+network nor a card for import; it only needs docker and (for the CLI) root/sudo.
+
+### Build the bundle (on a networked machine)
+
+```bash
+python3 "$SKILL_DIR/scripts/rivshub_release.py" \
+  --host 192.0.2.10 --user ubuntu \
+  --component rivs-sdk --version 1.0.5.2-v1 \
+  --mode fetch --output ./offline
+```
+
+Or, when the skill runs on the same machine, `--host local` (no SSH at all).
+
+The output directory ends up with:
+
+| File | Purpose |
+|---|---|
+| `rivshub-update-<comp>-<version>-<arch>.tar` | the bundle: signed catalog + extracted `docker save` tree (+ CLI deb in `installer/`) |
+| `...tar.sha256` | integrity check for the copy |
+| `README.txt` | manual commands, in case the skill is not used on the target |
+| `RivsHub-CLI_<ver>_<arch>.deb` | CLI installer for a machine that does not have rivshub |
+
+Image bundles are stored as a plain `.tar` on purpose: docker layers are already
+compressed, so gzip would only burn ~25 minutes for well under 1%. `--compress`
+forces gzip if a customer insists.
+
+If the image is already present locally it is reused; otherwise `rivshub update
+download` pulls it (still needs the card for registry auth).
+
+Copy the `.tar` (and `.deb`) to the target — USB, scp, whatever the site allows.
+Verify with `sha256sum -c <bundle>.tar.sha256` after the copy.
+
+### Install (on the offline target)
+
+```bash
+# bundle already copied to the target:
+python3 "$SKILL_DIR/scripts/rivshub_release.py" \
+  --host 192.0.2.20 --user ubuntu \
+  --mode import --bundle-on-target /data/rivshub-update-rivs-sdk-1.0.5.2-v1-x86_64.tar \
+  --yes --allow-downgrade
+
+# or upload from this machine (progress is shown):
+python3 "$SKILL_DIR/scripts/rivshub_release.py" \
+  --host 192.0.2.20 --user ubuntu \
+  --mode import --bundle ./offline/rivshub-update-rivs-sdk-1.0.5.2-v1-x86_64.tar \
+  --yes --allow-downgrade
+```
+
+Import first installs `rivshub` from the bundle's CLI deb when it is missing (root or
+sudo), runs `rivshub update import` (verifies the signed catalog, image ID, tags and
+layers), then applies and verifies exactly like the online flow. Nothing contacts the
+network. The bundle uploaded by `--bundle` is removed from `/tmp` afterwards unless
+`--keep-bundle` is given. `--target-dir` changes the upload location.
+
+`--mode import` without `--yes` stops after import and prints the apply command.
+
+### Cardless staging
+
+A machine with internet but no Enrigin card cannot pull the SDK image. It can still
+download the public CLI (and optional desktop package):
+
+```bash
+python3 "$SKILL_DIR/scripts/rivshub_release.py" --host local \
+  --mode installer --output ./offline [--with-desktop]
+```
+
+Copy the `.deb` files, install them with `dpkg -i`, and use a bundle built elsewhere
+for the image.
+
+## Progress output
+
+Every mode prints numbered phases such as `[3/6] Downloading release` and a moving
+detail line: pull size (`pulling ... 8.75 GiB`), layer counts, percent, `saving image`,
+`packing the bundle`, `uploading ...`, `verifying and loading the bundle`,
+`installing image into docker`, `apply running`, with elapsed time. In a TTY the line
+is rewritten in place; when output is captured it is emitted as throttled plain lines.
 
 ## Safety rules
 

@@ -7,16 +7,21 @@ Drives `rivshub update` on a target machine over SSH. See SKILL.md for usage.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import pty
 import re
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 SERVER = "https://rivshub.enrigin.com.cn"
 INSTALL_SH_URL = f"{SERVER}/install.sh"
@@ -106,6 +111,95 @@ def human_bytes(num: Optional[int]) -> str:
             return f"{value:.2f} {unit}"
         value /= 1024
     return f"{num} B"
+
+
+def format_duration(seconds: float) -> str:
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total // 3600}h{(total % 3600) // 60:02d}m"
+
+
+def arch_to_deb(arch: str) -> str:
+    return {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "amd64": "amd64"}.get(arch, arch)
+
+
+class Progress:
+    """Numbered phases plus a rate-limited live detail line.
+
+    Phases go to stderr so stdout stays clean for the report. On a terminal the
+    detail line is rewritten in place; when the output is captured it degrades to
+    at most one plain line every few seconds so logs stay readable.
+    """
+
+    def __init__(self, total: int):
+        self.total = max(1, total)
+        self.index = 0
+        self.stream = sys.stderr
+        self.tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.phase = ""
+        self.detail = ""
+        self.fraction: Optional[float] = None
+        self.started = time.time()
+        self.phase_started = time.time()
+        self.last_render = 0.0
+        self._wide = 0
+
+    def _clear(self) -> None:
+        if self.tty and self._wide:
+            self.stream.write("\r" + " " * self._wide + "\r")
+            self._wide = 0
+
+    def step(self, title: str) -> None:
+        self.index = min(self.index + 1, self.total)
+        self._clear()
+        self.phase = title
+        self.detail = ""
+        self.fraction = None
+        self.phase_started = time.time()
+        self.stream.write(f"\n[{self.index}/{self.total}] {title}\n")
+        self.stream.flush()
+        self.last_render = time.time()
+
+    def update(self, detail: Optional[str] = None, fraction: Optional[float] = None,
+               force: bool = False) -> None:
+        if detail is not None:
+            self.detail = detail
+            self.fraction = None
+        if fraction is not None:
+            self.fraction = max(0.0, min(1.0, fraction))
+        now = time.time()
+        gap = 0.8 if self.tty else 4.0
+        if not force and now - self.last_render < gap:
+            return
+        line = self.detail
+        if self.fraction is not None:
+            line += f"  {self.fraction * 100:5.1f}%"
+        line += f"  ({format_duration(now - self.phase_started)})"
+        if not self.detail:
+            return
+        if self.tty:
+            self.stream.write("\r" + line + " " * max(0, self._wide - len(line)) + "\r")
+            self._wide = max(len(line), self._wide)
+        else:
+            self.stream.write(f"      {line}\n")
+        self.stream.flush()
+        self.last_render = now
+
+    def note(self, text: str) -> None:
+        self._clear()
+        self.stream.write(f"      {text}\n")
+        self.stream.flush()
+        self.last_render = time.time()
+
+    def finish_phase(self) -> None:
+        if self.tty:
+            self._clear()
+            self.stream.write(f"      {self.detail}\n" if self.detail else "")
+            self.stream.flush()
+
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +300,215 @@ class Remote:
         rc = proc.wait()
         return rc, "".join(output)
 
+    def stream(self, command: str, on_line, timeout: int = 21600,
+               prefix: str = "", on_tick=None) -> int:
+        """Run a command, feeding stdout+stderr lines to `on_line` as they arrive."""
+        argv = self._argv() + ["bash -s"]
+        script = ("set -o pipefail\n" + (prefix + "\n" if prefix else "") + command + "\n").encode()
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, env=self._env(),
+            start_new_session=True, bufsize=0,
+        )
+        return _stream_process(proc, script, on_line, timeout, on_tick)
+
+    def upload(self, local_path: str, remote_path: str, progress: Optional[Progress] = None,
+               timeout: int = 21600) -> None:
+        """Copy a local file to the target over ssh, reporting byte progress."""
+        size = os.path.getsize(local_path)
+        argv = self._argv() + ["cat > " + shlex.quote(remote_path)]
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, env=self._env(),
+        )
+        assert proc.stdin and proc.stderr
+        sent = 0
+        try:
+            with open(local_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    proc.stdin.write(chunk)
+                    sent += len(chunk)
+                    if progress:
+                        progress.update(
+                            f"uploading {human_bytes(sent)} / {human_bytes(size)}",
+                            sent / size if size else None,
+                        )
+            proc.stdin.close()
+            rc = proc.wait(timeout=timeout)
+        except (BrokenPipeError, OSError) as exc:
+            _terminate(proc)
+            raise SkillError(f"upload to {remote_path} failed: {exc}") from exc
+        except subprocess.TimeoutExpired:
+            _terminate(proc)
+            raise DownloadTimeout(f"upload timed out after {timeout}s")
+        if rc != 0:
+            err = proc.stderr.read().decode("utf-8", "replace")
+            raise SkillError(f"upload to {remote_path} failed (rc={rc}):\n{err[-2000:]}")
+
+
+def _terminate(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except Exception:
+        pass
+
+
+def _stream_process(proc: subprocess.Popen, script: bytes, on_line, timeout: int,
+                    on_tick=None) -> int:
+    """Feed process output lines to `on_line` until EOF or timeout; return the rc."""
+    assert proc.stdin and proc.stdout
+    try:
+        proc.stdin.write(script)
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    fd = proc.stdout.fileno()
+    buf = b""
+    deadline = time.time() + timeout
+    last_tick = time.time()
+    try:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise DownloadTimeout(f"command is still running after {timeout}s")
+            ready, _, _ = select.select([fd], [], [], min(1.0, remaining))
+            if not ready:
+                if on_tick and time.time() - last_tick >= 20:
+                    on_tick()
+                    last_tick = time.time()
+                continue
+            last_tick = time.time()
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf += chunk
+            # Docker/rivshub draw progress bars with bare \r; split on either
+            # so those updates reach the progress line instead of piling up.
+            while True:
+                m = re.search(rb"[\r\n]", buf)
+                if not m:
+                    break
+                raw, buf = buf[:m.start()], buf[m.end():]
+                text = raw.decode("utf-8", "replace").rstrip("\r")
+                if text:
+                    on_line(text)
+        if buf:
+            on_line(buf.decode("utf-8", "replace").rstrip())
+        return proc.wait(timeout=10)
+    except BaseException:
+        _terminate(proc)
+        raise
+
+
+class LocalRemote:
+    """Same transport surface as Remote, for `--host local`."""
+
+    def __init__(self, user: str):
+        self.host = "local"
+        self.user = user or "local"
+        self.password = None
+        self.identity = None
+
+    def _env(self) -> Dict[str, str]:
+        keep = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SSH_AUTH_SOCK", "TERM")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        return env
+
+    def run_script(self, script: str, timeout: int = 120) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(
+                ["bash", "-s"], input=script, capture_output=True, text=True,
+                timeout=timeout, env=self._env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DownloadTimeout(f"command timed out after {timeout}s") from exc
+
+    def run(self, command: str, timeout: int = 120) -> subprocess.CompletedProcess:
+        return self.run_script("set -o pipefail\n" + command + "\n", timeout=timeout)
+
+    def stream(self, command: str, on_line, timeout: int = 21600,
+               prefix: str = "", on_tick=None) -> int:
+        script = ("set -o pipefail\n" + (prefix + "\n" if prefix else "") + command + "\n").encode()
+        proc = subprocess.Popen(
+            ["bash", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, env=self._env(),
+            start_new_session=True, bufsize=0,
+        )
+        return _stream_process(proc, script, on_line, timeout, on_tick)
+
+    def upload(self, local_path: str, remote_path: str, progress: Optional[Progress] = None,
+               timeout: int = 21600) -> None:
+        size = os.path.getsize(local_path)
+        sent = 0
+        with open(local_path, "rb") as src, open(remote_path, "wb") as dst:
+            while True:
+                chunk = src.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                dst.write(chunk)
+                sent += len(chunk)
+                if progress:
+                    progress.update(
+                        f"copying {human_bytes(sent)} / {human_bytes(size)}",
+                        sent / size if size else None,
+                    )
+
+    def run_tty(self, command: str, secret: Optional[str], timeout: int,
+                echo: bool = True) -> Tuple[int, str]:
+        """Run `command` on a pty locally and answer password prompts on it."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ["bash", "-lc", command], stdin=slave, stdout=slave, stderr=slave,
+            env=self._env(), close_fds=True,
+        )
+        os.close(slave)
+        output: List[str] = []
+        sent = False
+        deadline = time.time() + timeout
+        prompt_re = re.compile(r"\[sudo\] password|sudo.*password|密码|Password:", re.I)
+        try:
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise DownloadTimeout(f"tty command timed out after {timeout}s")
+                ready, _, _ = select.select([master], [], [], min(1.0, remaining))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", "replace")
+                output.append(text)
+                if echo:
+                    sys.stderr.write(text)
+                    sys.stderr.flush()
+                if secret and not sent and prompt_re.search(text):
+                    os.write(master, (secret + "\n").encode())
+                    sent = True
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        rc = proc.wait()
+        return rc, "".join(output)
+
 
 # ---------------------------------------------------------------------------
 # Planning model
@@ -280,6 +583,11 @@ class RivsHubRelease:
         self.check: Optional[Dict[str, Any]] = None
         self.plan: Optional[Plan] = None
         self.catalogs: Dict[str, Any] = {}
+        self.raw_catalogs: Dict[str, Any] = {}
+        self.p = Progress(4)
+        self.force_apply = False
+        self._layers_done: set = set()
+        self._layers_total = 0
 
     # -- logging ------------------------------------------------------------
 
@@ -290,13 +598,17 @@ class RivsHubRelease:
         print(f"WARN: {msg}", file=sys.stderr, flush=True)
 
     def step(self, title: str) -> None:
-        self.info("")
-        self.info(f"== {title} ==")
+        self.p.step(title)
 
     # -- 1. discovery -------------------------------------------------------
 
-    def discover(self) -> Preflight:
+    def discover(self, need_network: bool = True, require_accel: bool = True) -> Preflight:
         self.step("Environment discovery")
+        net_probe = (
+            "echo \"http_code=$(curl -sS -m 12 -o /dev/null -w '%{http_code}' "
+            f"{SERVER}/api/public/downloads 2>/dev/null)\""
+            if need_network else 'echo "http_code=skipped"'
+        )
         script = r"""
 set +e
 echo "uname=$(uname -s 2>/dev/null)"
@@ -315,7 +627,7 @@ echo "is_root=$([ "$(id -u)" = 0 ] && echo 1 || echo 0)"
 echo "sudo_path=$(command -v sudo 2>/dev/null)"
 echo "has_dpkg_apt=$([ -n "$(command -v dpkg 2>/dev/null)" ] && [ -n "$(command -v apt-get 2>/dev/null)" ] && echo 1 || echo 0)"
 sudo -n true >/dev/null 2>&1 && echo "sudo_nopass=1" || echo "sudo_nopass=0"
-echo "http_code=$(curl -sS -m 12 -o /dev/null -w '%{http_code}' https://rivshub.enrigin.com.cn/api/public/downloads 2>/dev/null)"
+@@NET@@
 echo "accelerators=$(lspci -nn 2>/dev/null | grep -ci '1fbd:')"
 echo "ecu_nodes=$(ls -1 /dev/ecu* 2>/dev/null | tr '\n' ',')"
 echo "packages_begin"
@@ -324,7 +636,7 @@ echo "packages_end"
 echo "images_begin"
 docker images --format '{{.Repository}}:{{.Tag}}|{{.ID}}' 2>/dev/null | grep -i all_in_one
 echo "images_end"
-"""
+""".replace("@@NET@@", net_probe)
         cp = self.r.run_script(script, timeout=90)
         lines = cp.stdout.splitlines()
         pre = Preflight()
@@ -421,14 +733,17 @@ echo "images_end"
             )
         if pre.arch not in ("x86_64", "aarch64"):
             raise SkillError(f"unsupported architecture {pre.arch}", EXIT_PREFLIGHT)
-        if not accel_note:
+        if require_accel and not accel_note:
             raise SkillError(
                 "no Enrigin accelerator found (PCI vendor 1fbd / /dev/ecu*); "
                 "online updates require a card — use an offline bundle via "
-                "`rivshub update import <bundle.tar>`",
+                "`rivshub update import <bundle.tar>` or --mode import",
                 EXIT_PREFLIGHT,
             )
-        if pre.http_code != "200":
+        if not require_accel and not accel_note:
+            self.warn("no Enrigin accelerator detected; offline import will proceed "
+                      "(the image loads without one, but it cannot run here)")
+        if need_network and pre.http_code != "200":
             raise SkillError(
                 f"target cannot reach {SERVER} (HTTP {pre.http_code})", EXIT_PREFLIGHT
             )
@@ -447,11 +762,12 @@ echo "images_end"
     def ensure_rivshub(self) -> None:
         pre = self.pre
         assert pre
+        self.step("Rivshub CLI")
         if pre.rivshub_path:
+            self.p.note(f"rivshub {pre.rivshub_version} already installed at {pre.rivshub_path}")
             return
         if self.args.no_install:
             raise SkillError("rivshub is not installed and --no-install was given", EXIT_PREFLIGHT)
-        self.step("Installing rivshub CLI")
         if not (pre.is_root or pre.sudo_passwordless or self.args.sudo_password):
             missing = "" if pre.sudo_path else " (sudo is not installed on the target)"
             raise SkillError(
@@ -461,6 +777,7 @@ echo "images_end"
                 EXIT_PREFLIGHT,
             )
         sudo_pw = self.args.sudo_password
+        self.p.update("downloading the rivshub installer", force=True)
         download = f"""
 set -e
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
@@ -472,6 +789,7 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 "failed to download the rivshub installer:\n" + (dl.stderr or dl.stdout)[-3000:],
                 EXIT_PREFLIGHT,
             )
+        self.p.update("installing the rivshub CLI package", force=True)
         env_prefix = "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "
         if pre.is_root:
             cp = self.r.run_script(env_prefix + "bash /tmp/rivshub-install.sh cli", timeout=420)
@@ -489,12 +807,47 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 "rivshub CLI installation failed:\n" + (out or "")[-3000:],
                 EXIT_PREFLIGHT,
             )
+        self._refresh_rivshub()
+        self.p.note(f"installed rivshub {pre.rivshub_version} at {pre.rivshub_path}")
+
+    def _refresh_rivshub(self) -> None:
+        assert self.pre
         verify = self.r.run("command -v rivshub && rivshub --version", timeout=30)
         if verify.returncode != 0:
             raise SkillError("rivshub installation did not produce a working CLI", EXIT_PREFLIGHT)
-        pre.rivshub_path = verify.stdout.splitlines()[0].strip()
-        pre.rivshub_version = verify.stdout.splitlines()[-1].strip()
-        self.info(f"installed rivshub {pre.rivshub_version} at {pre.rivshub_path}")
+        self.pre.rivshub_path = verify.stdout.splitlines()[0].strip()
+        self.pre.rivshub_version = verify.stdout.splitlines()[-1].strip()
+
+    def install_cli_deb(self, deb_path: str) -> None:
+        """Install a RivsHub CLI .deb that is already on the target."""
+        assert self.pre
+        pre = self.pre
+        if pre.is_root:
+            cmd = "dpkg -i " + shlex.quote(deb_path)
+        elif pre.sudo_passwordless:
+            cmd = "sudo -n env DEBIAN_FRONTEND=noninteractive dpkg -i " + shlex.quote(deb_path)
+        elif self.args.sudo_password:
+            cmd = "sudo env DEBIAN_FRONTEND=noninteractive dpkg -i " + shlex.quote(deb_path)
+        else:
+            raise SkillError(
+                "installing rivshub from the bundle needs sudo; provide "
+                "--sudo-password/RIVSHUB_SUDO_PASSWORD or configure passwordless sudo",
+                EXIT_PREFLIGHT,
+            )
+        env_prefix = "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a\n"
+        needs_tty = not pre.is_root and not pre.sudo_passwordless
+        if needs_tty:
+            rc, out = self.r.run_tty(env_prefix + cmd, self.args.sudo_password, 420, echo=False)
+        else:
+            cp = self.r.run_script(env_prefix + "set -e\n" + cmd, timeout=420)
+            rc, out = cp.returncode, (cp.stderr or cp.stdout)
+        if rc != 0:
+            raise SkillError(
+                f"installing {deb_path} failed (rc={rc}):\n{(out or '')[-2000:]}",
+                EXIT_PREFLIGHT,
+            )
+        self._refresh_rivshub()
+        self.p.note(f"installed rivshub {pre.rivshub_version}")
 
     # -- 3. registration / check -------------------------------------------
 
@@ -539,20 +892,28 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
         self.load_state_catalogs()
         return data
 
-    def load_state_catalogs(self) -> None:
-        """Read the richer catalog (image ids, requires, sizes) from rivshub state."""
+    def load_state(self) -> Dict[str, Any]:
+        """Read the raw rivshub state (used for progress and offline bundles)."""
         cp = self.r.run(
             "cat ~/.config/RivsHub/update/state.json 2>/dev/null || true", timeout=60
         )
         try:
             state = extract_json(cp.stdout)
         except ValueError:
-            self.catalogs = {}
-            return
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def load_state_catalogs(self) -> None:
+        """Read the richer catalog (image ids, requires, sizes) from rivshub state."""
+        state = self.load_state()
         catalogs = state.get("catalogs") or {}
         parsed: Dict[str, Any] = {}
+        raw: Dict[str, Any] = {}
         for name, entry in catalogs.items():
-            manifest = entry.get("manifest") if isinstance(entry, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            raw[name] = entry
+            manifest = entry.get("manifest")
             if isinstance(manifest, str):
                 try:
                     manifest = json.loads(manifest)
@@ -561,6 +922,7 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             if isinstance(manifest, dict):
                 parsed[name] = manifest
         self.catalogs = parsed
+        self.raw_catalogs = raw
 
     # -- 4. plan ------------------------------------------------------------
 
@@ -637,21 +999,34 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 )
             chosen = exact[0]
         else:
-            chosen = next((v for v in versions if v.get("recommended")), None)
-            if chosen is None:
-                chosen = max(versions, key=lambda v: version_key(v.get("version", "0")))
+            # Default to the newest published version. The catalog's own
+            # "recommended" flag can lag (a colleague's machine defaulted to
+            # 1.0.5.3 while 1.0.6.0 was published); if the newest is blocked the
+            # plan below says why, instead of silently picking an older release.
+            pool = [v for v in versions
+                    if str(v.get("status") or "published") == "published"] or versions
+            chosen = max(pool, key=lambda v: (
+                version_key(v.get("version", "0")),
+                str(v.get("publishedAt") or ""),
+            ))
         target = chosen["version"]
         meta = self._catalog_meta(target)
 
         relation = chosen.get("relation")
-        if not relation:
-            relation = (
-                "current" if current == target else
-                ("upgrade" if current and compare_versions(target, current) > 0 else "downgrade")
-            )
         if relation == "installed":
-            # The image is already present locally; treat it as available.
-            relation = "current"
+            # rivshub means "these image layers are present locally but not
+            # active". Applying still tags/activates it, so classify by version
+            # direction instead of pretending it is already current.
+            relation = ""
+        if not relation:
+            if not current:
+                relation = "install"
+            elif current == target:
+                relation = "current"
+            elif compare_versions(target, current) > 0:
+                relation = "upgrade"
+            else:
+                relation = "downgrade"
         direction = compare_versions(target, current) if current else 1
         if current and direction < 0 and relation not in ("current", "downgrade"):
             relation = "downgrade"
@@ -688,7 +1063,7 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 raise SkillError(f"{target} requires {dep} {constraint}, but {dep} is not installed")
             if not satisfies(have, constraint):
                 raise SkillError(f"{target} requires {dep} {constraint}; this machine has {have}")
-        if size and free is not None and free < size * 1.1:
+        if size and free is not None and free < size * 1.1 and self.args.mode not in ("fetch", "import"):
             raise SkillError(
                 f"insufficient space on docker root {self.pre.docker_root}: "
                 f"need ~{human_bytes(int(size * 1.1))}, have {human_bytes(free)}"
@@ -718,6 +1093,8 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             warnings=warnings,
         )
         self.plan = plan
+        self._layers_done = set()
+        self._layers_total = len(image.get("diffIds") or [])
         self.report["plan"] = {
             "component": plan.component,
             "current": plan.current,
@@ -751,6 +1128,44 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             self.warn(w)
         return plan
 
+    def _consume_progress(self, line: str) -> None:
+        """Turn rivshub's progress lines into phase/detail updates."""
+        s = line.strip()
+        if not s:
+            return
+        m = re.search(r"\bpulling (\S+) \(([\d.]+) GB\)", s)
+        if m:
+            self.p.update(f"downloading image {m.group(1)} ({m.group(2)} GB)", force=True)
+            return
+        m = re.match(r"^\S+:\s+(\S+):\s+(?:Pull complete|Download complete|Already exists)\s*$", s)
+        if m:
+            self._layers_done.add(m.group(1))
+            total = self._layers_total or 0
+            frac = (len(self._layers_done) / total) if total else None
+            self.p.update(
+                f"downloaded layers {len(self._layers_done)}/{total or '?'}", fraction=frac
+            )
+            return
+        m = re.match(r"^\S+:\s+(\d+)%\s*$", s)
+        if m:
+            pct = int(m.group(1))
+            self.p.update(f"downloading {pct}%", fraction=pct / 100.0)
+            return
+        if "loading image" in s:
+            self.p.update("installing image into docker", force=True)
+            return
+        if s.startswith("extracting "):
+            self.p.update("unpacking bundle", force=True)
+            return
+        if re.search(r": installing ", s):
+            self.p.update("installing package", force=True)
+            return
+        if "updated to" in s:
+            self.p.update(s, force=True)
+            return
+        if "verified" in s or "Imported " in s:
+            self.p.update(s, force=True)
+
     # -- 5. apply -----------------------------------------------------------
 
     def _apply_command(self) -> str:
@@ -775,8 +1190,9 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 "show it to the user, then apply)",
                 EXIT_CONFIRM,
             )
-        if self.plan.relation == "current":
+        if self.plan.relation == "current" and not self.force_apply:
             self.info("target version is already installed; apply is a no-op")
+            self.p.note("already installed; nothing to apply")
             self.report["apply"] = {"skipped": True, "reason": "already current"}
             return {"skipped": True}
         if self.plan.relation == "downgrade" and not self.args.allow_downgrade:
@@ -819,16 +1235,17 @@ echo STARTED
     def _poll_apply(self) -> Dict[str, Any]:
         assert self.plan
         deadline = time.time() + self.args.timeout
-        last_tail = ""
         last_tick = 0.0
         start = time.time()
+        err_offset = 0
+        self.p.update("starting the apply job", force=True)
         while True:
             probe = f"""
 if [ -f {APPLY_RC} ]; then echo "RC=$(cat {APPLY_RC})"; else echo "RC=RUNNING"; fi
 echo "PID=$(cat {APPLY_PID} 2>/dev/null)"
 echo "FREE=$(df -B1 --output=avail {shlex.quote(self.pre.docker_root or '/')} 2>/dev/null | tail -1)"
 echo "TAIL_BEGIN"
-tail -n 2 {APPLY_ERR} 2>/dev/null
+if [ -f {APPLY_ERR} ]; then tail -c +{err_offset + 1} {APPLY_ERR}; fi
 echo "TAIL_END"
 """
             cp = self.r.run_script(probe, timeout=30)
@@ -836,10 +1253,12 @@ echo "TAIL_END"
             rc = None
             pid = ""
             free = None
-            tail = ""
+            chunk = ""
             if "TAIL_BEGIN" in text and "TAIL_END" in text:
                 head, _, rest = text.partition("TAIL_BEGIN")
-                tail = rest.split("TAIL_END", 1)[0].strip()
+                chunk = rest.split("TAIL_END", 1)[0]
+                if chunk.startswith("\n"):
+                    chunk = chunk[1:]
                 for line in head.splitlines():
                     if line.startswith("RC="):
                         val = line[3:].strip()
@@ -851,16 +1270,19 @@ echo "TAIL_END"
                             free = int(line[5:].strip())
                         except ValueError:
                             free = None
+            err_offset += len(chunk.encode("utf-8"))
+            for line in chunk.splitlines():
+                self._consume_progress(line)
+
             elapsed = int(time.time() - start)
-            if tail and tail != last_tail:
-                for line in tail.splitlines()[-2:]:
-                    self.info(f"[{elapsed:5d}s] {line}")
-                last_tail = tail
-            elif time.time() - last_tick > 30:
-                self.info(f"[{elapsed:5d}s] running (pid {pid}, free {human_bytes(free)})")
-            last_tick = time.time()
+            if time.time() - last_tick > 30:
+                self.p.update(
+                    f"apply running (pid {pid}, free {human_bytes(free)})", force=True
+                )
+                last_tick = time.time()
 
             if rc is not None:
+                self.p.finish_phase()
                 log = self.r.run(f"cat {APPLY_LOG} 2>/dev/null || true", timeout=60).stdout
                 err = self.r.run(f"tail -n 80 {APPLY_ERR} 2>/dev/null || true", timeout=60).stdout
                 result: Dict[str, Any] = {"rc": rc, "stdout": log[-4000:], "stderrTail": err[-4000:]}
@@ -1069,11 +1491,736 @@ echo "TAIL_END"
                 return True
         raise SkillError("target did not come back after reboot", EXIT_TIMEOUT)
 
+    # -- offline staging ----------------------------------------------------
+
+    def discover_minimal(self) -> Preflight:
+        """OS/arch/userland only: no card, no rivshub, no docker, no network."""
+        self.step("Environment discovery")
+        script = r"""
+set +e
+echo "uname=$(uname -s 2>/dev/null)"
+echo "arch=$(uname -m 2>/dev/null)"
+if [ -r /etc/os-release ]; then . /etc/os-release; fi
+echo "os_id=${ID:-}"
+echo "os_version=${VERSION_ID:-}"
+echo "os_name=${PRETTY_NAME:-}"
+echo "is_root=$([ "$(id -u)" = 0 ] && echo 1 || echo 0)"
+echo "sudo_path=$(command -v sudo 2>/dev/null)"
+echo "has_dpkg_apt=$([ -n "$(command -v dpkg 2>/dev/null)" ] && [ -n "$(command -v apt-get 2>/dev/null)" ] && echo 1 || echo 0)"
+"""
+        cp = self.r.run_script(script, timeout=60)
+        pre = Preflight()
+        for line in cp.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key == "uname" and value and value != "Linux":
+                raise SkillError(f"target is not Linux ({value})", EXIT_PREFLIGHT)
+            if key in ("os_id", "os_version", "os_name", "arch"):
+                setattr(pre, key, value)
+            elif key == "is_root":
+                pre.is_root = value == "1"
+            elif key == "sudo_path":
+                pre.sudo_path = value
+            elif key == "has_dpkg_apt":
+                pre.has_dpkg_apt = value == "1"
+        self.pre = pre
+        self.info(f"target      : {self.r.user}@{self.r.host}")
+        self.info(f"os          : {pre.os_name or pre.os_id} {pre.os_version} ({pre.arch})")
+        if not pre.os_supported:
+            raise SkillError(
+                f"unsupported OS '{pre.os_id} {pre.os_version}': the RivsHub CLI package "
+                "needs a Debian-family userland (dpkg)",
+                EXIT_PREFLIGHT,
+            )
+        if pre.arch not in ("x86_64", "aarch64"):
+            raise SkillError(f"unsupported architecture {pre.arch}", EXIT_PREFLIGHT)
+        return pre
+
+    def _free_bytes(self, path: str) -> Optional[int]:
+        cp = self.r.run(
+            f"df -B1 --output=avail {shlex.quote(path)} 2>/dev/null | tail -1", timeout=30
+        )
+        try:
+            return int(cp.stdout.strip())
+        except ValueError:
+            return None
+
+    def _write_text(self, path: str, text: str) -> None:
+        payload = base64.b64encode(text.encode("utf-8")).decode()
+        cp = self.r.run_script(
+            f"printf '%s' {shlex.quote(payload)} | base64 -d > {shlex.quote(path)}", timeout=60
+        )
+        if cp.returncode != 0:
+            raise SkillError(f"could not write {path}: {(cp.stderr or cp.stdout)[-1000:]}")
+
+    def _sha256(self, path: str) -> str:
+        cp = self.r.run(f"sha256sum {shlex.quote(path)} 2>/dev/null | awk '{{print $1}}'", timeout=1800)
+        return cp.stdout.strip()
+
+    def _public_downloads(self) -> Dict[str, Any]:
+        cp = self.r.run(f"curl -fsSL --retry 3 -m 60 {SERVER}/api/public/downloads", timeout=120)
+        if cp.returncode != 0:
+            raise SkillError(
+                "cannot read the public download list; this machine must reach "
+                f"{SERVER} (use --host local on a networked machine, or copy a bundle "
+                f"downloaded elsewhere):\n{(cp.stderr or cp.stdout)[-1500:]}",
+                EXIT_PREFLIGHT,
+            )
+        try:
+            data = extract_json(cp.stdout)
+        except ValueError:
+            raise SkillError("the public download list did not return JSON")
+        if not isinstance(data, dict):
+            raise SkillError(f"unexpected public download list: {data!r}")
+        return data
+
+    def _download_public(self, outdir: str, copy_dir: Optional[str] = None) -> List[str]:
+        """Fetch the public RivsHub CLI (and optionally desktop) .deb packages."""
+        assert self.pre
+        catalog = self._public_downloads()
+        wanted = ["cli"] + (["desktop"] if self.args.with_desktop else [])
+        packages = catalog.get("packages") or []
+        selected: List[Dict[str, Any]] = []
+        for name in wanted:
+            matches = [
+                p for p in packages
+                if p.get("component") == name and p.get("format") == "deb"
+                and p.get("arch") == self.pre.arch
+            ]
+            if not matches:
+                self.warn(f"the public download list has no {name} .deb for {self.pre.arch}")
+                continue
+            selected.append(matches[0])
+        if not selected:
+            raise SkillError(
+                f"the public download list has no .deb package for {self.pre.arch}; "
+                "copy the RivsHub CLI package manually or install rivshub first",
+                EXIT_PREFLIGHT,
+            )
+        self.r.run(f"mkdir -p {shlex.quote(outdir)}", timeout=30)
+        if copy_dir:
+            self.r.run(f"mkdir -p {shlex.quote(copy_dir)}", timeout=30)
+        paths: List[str] = []
+        for pkg in selected:
+            filename = str(pkg.get("filename") or "")
+            url = str(pkg.get("url") or "")
+            size = int(pkg.get("size") or 0)
+            sha = str(pkg.get("sha256") or "")
+            if not filename or not url.startswith("/"):
+                raise SkillError(f"malformed public package entry: {pkg!r}")
+            dest = f"{outdir.rstrip('/')}/{filename}"
+            have = self.r.run(f"test -f {shlex.quote(dest)} && sha256sum {shlex.quote(dest)} | awk '{{print $1}}'", timeout=120)
+            if sha and have.stdout.strip() == sha:
+                self.p.note(f"{filename} already downloaded and verified")
+            else:
+                self.p.update(f"downloading {filename} ({human_bytes(size)})", force=True)
+                tmp = dest + ".part"
+                cp = self.r.run(
+                    "curl -fSL --retry 3 --connect-timeout 20 -o "
+                    + shlex.quote(tmp) + " " + shlex.quote(SERVER + url),
+                    timeout=1800,
+                )
+                if cp.returncode != 0:
+                    self.r.run(f"rm -f {shlex.quote(tmp)}", timeout=30)
+                    raise SkillError(
+                        f"downloading {filename} failed:\n{(cp.stderr or cp.stdout)[-1500:]}"
+                    )
+                got = self._sha256(tmp)
+                if sha and got != sha:
+                    self.r.run(f"rm -f {shlex.quote(tmp)}", timeout=30)
+                    raise SkillError(f"{filename} checksum mismatch: {got} != {sha}")
+                self.r.run(f"mv {shlex.quote(tmp)} {shlex.quote(dest)}", timeout=30)
+                self.p.note(f"{filename}: sha256 {got[:16]}... OK")
+            if copy_dir:
+                self.r.run(
+                    f"cp {shlex.quote(dest)} {shlex.quote(copy_dir.rstrip('/') + '/' + filename)}",
+                    timeout=60,
+                )
+            paths.append(dest)
+        return paths
+
+    def _digest_ref(self, image: Dict[str, Any]) -> str:
+        device = (self.check or {}).get("device") or {}
+        server = device.get("server") or SERVER
+        host = urlparse(server).netloc or urlparse(SERVER).netloc
+        return f"{host}/{image.get('repository')}@{image.get('digest')}"
+
+    def _image_state(self, ref: str) -> Optional[Tuple[str, List[str]]]:
+        fmt = "--format '{{.Id}}|{{json .RootFS.Layers}}'"
+        cp = self.r.run(f"docker image inspect {shlex.quote(ref)} {fmt} 2>/dev/null", timeout=60)
+        if cp.returncode != 0 or "|" not in cp.stdout:
+            return None
+        image_id, layers = cp.stdout.strip().split("|", 1)
+        try:
+            parsed = json.loads(layers)
+        except json.JSONDecodeError:
+            parsed = []
+        return image_id.strip(), [str(x) for x in parsed]
+
+    def _background(self, command: str, watch: str, total: Optional[int],
+                    phase: str, timeout: int, runtime: str) -> int:
+        """Run a long, quiet command detached and report growth of `watch`."""
+        rcfile = f"{runtime}.rc"
+        logfile = f"{runtime}.log"
+        inner = "set -o pipefail; " + command + f"; echo $? > {shlex.quote(rcfile)}"
+        script = f"""
+set +e
+rm -f {shlex.quote(rcfile)} {shlex.quote(logfile)}
+setsid nohup bash -c {shlex.quote(inner)} > {shlex.quote(logfile)} 2>&1 < /dev/null &
+echo STARTED
+"""
+        cp = self.r.run_script(script, timeout=60)
+        if "STARTED" not in cp.stdout:
+            raise SkillError("could not start a background step:\n" + (cp.stderr or cp.stdout)[-1500:])
+        deadline = time.time() + timeout
+        while True:
+            time.sleep(10)
+            rc_cp = self.r.run(f"cat {shlex.quote(rcfile)} 2>/dev/null", timeout=30)
+            size_cp = self.r.run(
+                f"du -sb {shlex.quote(watch)} 2>/dev/null | cut -f1", timeout=60
+            )
+            try:
+                produced = int(size_cp.stdout.strip() or 0)
+            except ValueError:
+                produced = 0
+            frac = (min(1.0, produced / total) if total else None)
+            detail = f"{phase}: starting" if produced <= 0 else f"{phase}: {human_bytes(produced)}"
+            if produced > 0 and total:
+                detail += f" / {human_bytes(total)}"
+            self.p.update(detail, fraction=frac, force=(not total))
+            rc_text = rc_cp.stdout.strip()
+            if rc_text:
+                rc = int(rc_text) if re.fullmatch(r"-?\d+", rc_text) else 1
+                if rc != 0:
+                    log = self.r.run(f"tail -n 40 {shlex.quote(logfile)} 2>/dev/null", timeout=30)
+                    raise SkillError(
+                        f"{phase} failed (rc={rc}):\n{(log.stdout or '')[-2500:]}"
+                    )
+                return rc
+            if time.time() > deadline:
+                raise DownloadTimeout(f"{phase} is still running after {timeout}s")
+
+    def fetch_bundle(self) -> Dict[str, Any]:
+        assert self.plan and self.pre
+        plan = self.plan
+        pre = self.pre
+        comp = plan.component
+        version = plan.target
+        args = self.args
+        image = plan.image or {}
+        kind = (plan.local_version_meta.get("install") or {}).get("kind") or ("image" if image else "")
+        if kind not in ("image", "deb", "run"):
+            raise SkillError(f"{comp} has an unsupported install kind: {kind!r}")
+        if kind != "image" and not (plan.local_version_meta.get("artifacts")):
+            raise SkillError(
+                f"{version} has no downloadable artifacts in the catalog this machine sees"
+            )
+
+        self.step("Downloading release")
+        if kind == "image":
+            local_name = image.get("localName")
+            image_id = image.get("imageId")
+            expected_layers = image.get("diffIds") or []
+            if not local_name or not image_id:
+                raise SkillError(f"{version} has no image metadata in the signed catalog")
+            self._layers_done = set()
+            self._layers_total = len(expected_layers)
+            state = self._image_state(local_name)
+            if state and state[0] == image_id:
+                self.p.note(f"{local_name} is already present; no pull needed")
+            else:
+                digest_ref = self._digest_ref(image)
+                pulled = self._image_state(digest_ref)
+                if pulled and pulled[0] == image_id:
+                    self.p.update(f"tagging the pulled image as {local_name}", force=True)
+                    self.r.run(
+                        f"docker tag {shlex.quote(digest_ref)} {shlex.quote(local_name)}", timeout=120
+                    )
+                else:
+                    parts = ["rivshub", "update", "download", "--component", comp, "--version", version]
+                    if plan.relation == "downgrade" or args.allow_downgrade:
+                        parts.append("--allow-downgrade")
+                    cmd = " ".join(shlex.quote(p) for p in parts)
+                    self.p.update(
+                        f"downloading image {image.get('localName')} "
+                        f"({human_bytes(image.get('size'))})", force=True
+                    )
+                    rc = self.r.stream(cmd, self._consume_progress,
+                                       timeout=args.download_timeout,
+                                       on_tick=lambda: self.p.update(force=True))
+                    if rc != 0:
+                        raise SkillError(f"`{cmd}` failed (rc={rc})")
+                    state = self._image_state(digest_ref)
+                    source = digest_ref
+                    if not (state and state[0] == image_id):
+                        state = self._image_state(image_id)
+                        source = image_id
+                    if not (state and state[0] == image_id):
+                        raise SkillError(
+                            f"the download finished but {local_name} ({image_id}) is not present"
+                        )
+                    self.p.update(f"tagging the image as {local_name}", force=True)
+                    self.r.run(
+                        f"docker tag {shlex.quote(source)} {shlex.quote(local_name)}", timeout=120
+                    )
+                state = self._image_state(local_name)
+            if not state or state[0] != image_id:
+                raise SkillError(f"image {local_name} does not match the signed image id {image_id}")
+            if expected_layers and state[1] != expected_layers:
+                raise SkillError(
+                    f"image layers do not match the signed catalog "
+                    f"({len(state[1])} local vs {len(expected_layers)} signed)"
+                )
+            self.p.note(f"image ready: {local_name} ({image_id[:19]}...)")
+        else:
+            artifact = (plan.local_version_meta.get("artifacts") or {}).get("external") \
+                or (plan.local_version_meta.get("artifacts") or {}).get("any")
+            if not artifact:
+                raise SkillError(f"{version} has no external artifact in the catalog")
+            parts = ["rivshub", "update", "download", "--component", comp, "--version", version]
+            if plan.relation == "downgrade" or args.allow_downgrade:
+                parts.append("--allow-downgrade")
+            cmd = " ".join(shlex.quote(p) for p in parts)
+            self.p.update(f"downloading {artifact.get('path')} ({human_bytes(artifact.get('size'))})",
+                          force=True)
+            rc = self.r.stream(cmd, self._consume_progress,
+                               timeout=args.download_timeout,
+                               on_tick=lambda: self.p.update(force=True))
+            if rc != 0:
+                raise SkillError(f"`{cmd}` failed (rc={rc})")
+            self.p.note(f"artifact ready: {artifact.get('path')}")
+
+        # ---- pack ---------------------------------------------------------
+        self.step("Packing offline bundle")
+        outdir = args.output or "rivshub-offline"
+        self.r.run(f"mkdir -p {shlex.quote(outdir)}", timeout=60)
+        base = f"rivshub-update-{comp}-{version}-{pre.arch}"
+        # Image layers are already compressed (gzip); re-compressing 30 GB gains
+        # almost nothing and costs ~25 minutes, so image bundles stay plain tar.
+        compress = kind != "image" or bool(getattr(args, "compress", False))
+        bundle_name = f"{base}.tar.gz" if compress else f"{base}.tar"
+        final = f"{outdir.rstrip('/')}/{bundle_name}"
+        exists = self.r.run(f"test -e {shlex.quote(final)} && echo yes", timeout=30)
+        if exists.stdout.strip():
+            if not args.force:
+                raise SkillError(f"{final} already exists (use --force to replace it)")
+            self.r.run(f"rm -f {shlex.quote(final)} {shlex.quote(final)}.sha256", timeout=30)
+        size = plan.size or 0
+        free = self._free_bytes(outdir)
+        if free is not None and size and free < size * 2.2:
+            raise SkillError(
+                f"not enough space in {outdir} to save and pack the image: "
+                f"need ~{human_bytes(int(size * 2.2))}, have {human_bytes(free)}"
+            )
+        tmp_cp = self.r.run("mktemp -d /tmp/rivshub-offline.XXXXXX", timeout=30)
+        tmp = tmp_cp.stdout.strip()
+        if not tmp:
+            raise SkillError("could not create a staging directory on the target")
+        top = f"{tmp}/{base}"
+        self.r.run(f"mkdir -p {shlex.quote(top)}", timeout=30)
+        try:
+            if kind == "image":
+                images_dir = f"{top}/images/{comp}"
+                self.r.run(f"mkdir -p {shlex.quote(images_dir)}", timeout=30)
+                self.p.update("saving the docker image", force=True)
+                rc = self._background(
+                    f"docker save {shlex.quote(image['localName'])} | tar -x -C {shlex.quote(images_dir)}",
+                    images_dir, image.get("size"), "saving image",
+                    args.download_timeout, f"{tmp}/save.progress",
+                )
+                if rc != 0:
+                    raise SkillError("docker save failed")
+                bundle: Dict[str, Any] = {
+                    "format": 1, "kind": "catalog", "releaseId": "catalog",
+                    "component": comp, "components": [comp], "version": version,
+                    "images": {comp: f"images/{comp}"},
+                }
+            else:
+                artifact = (plan.local_version_meta.get("artifacts") or {}).get("external") \
+                    or (plan.local_version_meta.get("artifacts") or {}).get("any")
+                rel = str(artifact.get("path"))
+                dest = f"{top}/files/{rel}"
+                self.r.run(f"mkdir -p {shlex.quote(dest.rsplit('/', 1)[0])}", timeout=30)
+                cache = f"$HOME/.config/RivsHub/update/cache/{artifact.get('sha256')}.{kind}"
+                self.p.update(f"copying {rel} into the bundle", force=True)
+                cp = self.r.run(
+                    f"cp {cache} {shlex.quote(dest)} && sha256sum {shlex.quote(dest)} | awk '{{print $1}}'",
+                    timeout=600,
+                )
+                if cp.returncode != 0:
+                    raise SkillError(
+                        f"could not copy {rel} from the rivshub cache:\n"
+                        f"{(cp.stderr or cp.stdout)[-1500:]}"
+                    )
+                if artifact.get("sha256") and cp.stdout.strip() != artifact.get("sha256"):
+                    raise SkillError(f"{rel} does not match the signed sha256")
+                bundle = {
+                    "format": 1, "kind": "catalog", "releaseId": "catalog",
+                    "component": comp, "components": [comp], "version": version,
+                }
+
+            raw_catalog = self.raw_catalogs.get(comp)
+            if not raw_catalog:
+                raise SkillError(
+                    "the signed catalog for this component is missing from the rivshub "
+                    "state; run `rivshub update check` first"
+                )
+            self._write_text(f"{top}/catalog.json",
+                             json.dumps(raw_catalog, ensure_ascii=False, indent=2))
+            self._write_text(f"{top}/bundle.json",
+                             json.dumps(bundle, ensure_ascii=False, indent=2))
+
+            cli_paths: List[str] = []
+            if not args.no_cli_deb:
+                self.p.update("downloading the RivsHub CLI installer", force=True)
+                try:
+                    cli_paths = self._download_public(outdir, copy_dir=f"{top}/installer")
+                except SkillError as exc:
+                    self.warn(f"continuing without the CLI installer: {exc}")
+
+            readme_lines = [
+                "RivsHub offline bundle",
+                f"component : {comp}",
+                f"version   : {version}",
+                f"arch      : {pre.arch}",
+                f"built     : {time.strftime('%Y-%m-%d %H:%M:%S%z')}",
+                "",
+                "Install on an offline machine (no network needed):",
+            ]
+            if kind == "image":
+                readme_lines += [
+                    f"  image     : {image.get('localName')} ({human_bytes(image.get('size'))})",
+                    f"  image id  : {image.get('imageId')}",
+                    "",
+                    "  sudo dpkg -i RivsHub-CLI_*.deb        # skip if rivshub is installed",
+                    f"  rivshub update import {bundle_name}",
+                    f"  rivshub update apply --component {comp} --version {version} --allow-downgrade",
+                    f"  docker image inspect {image.get('localName')} --format '{{{{.Id}}}}'",
+                ]
+            else:
+                readme_lines += [
+                    "  sudo dpkg -i RivsHub-CLI_*.deb        # skip if rivshub is installed",
+                    f"  rivshub update import {bundle_name}",
+                    f"  rivshub update apply --component {comp} --version {version}",
+                ]
+            readme_lines += [
+                "",
+                "Or use the rivshub-release skill:",
+                f"  rivshub_release.py --host <ip> --mode import --bundle {bundle_name} --yes",
+            ]
+            self._write_text(f"{top}/README.txt", "\n".join(readme_lines) + "\n")
+            self._write_text(f"{outdir.rstrip('/')}/README.txt", "\n".join(readme_lines) + "\n")
+
+            tmp_tar = f"{tmp}/{bundle_name}"
+            if compress:
+                self.p.update("compressing the bundle", force=True)
+                self._background(
+                    f"tar -czf {shlex.quote(tmp_tar)} -C {shlex.quote(tmp)} {shlex.quote(base)}",
+                    tmp_tar, None, "compressing bundle", args.download_timeout,
+                    f"{tmp}/tar.progress",
+                )
+            else:
+                total_cp = self.r.run(
+                    f"du -sb {shlex.quote(top)} | awk '{{print $1}}'", timeout=300
+                )
+                total_text = total_cp.stdout.strip()
+                total_bytes = int(total_text) if total_text.isdigit() else None
+                self.p.update("packing the bundle (layers are already compressed)",
+                              force=True)
+                self._background(
+                    f"tar -cf {shlex.quote(tmp_tar)} -C {shlex.quote(tmp)} {shlex.quote(base)}",
+                    tmp_tar, total_bytes, "packing bundle", args.download_timeout,
+                    f"{tmp}/tar.progress",
+                )
+            self.r.run(f"mv {shlex.quote(tmp_tar)} {shlex.quote(final)}", timeout=600)
+        finally:
+            self.r.run(f"rm -rf {shlex.quote(tmp)}", timeout=300)
+
+        self.p.update("computing the bundle checksum", force=True)
+        sha = self._sha256(final)
+        self._write_text(f"{final}.sha256", f"{sha}  {bundle_name}\n")
+        total_size = self.r.run(f"stat -c %s {shlex.quote(final)}", timeout=30).stdout.strip()
+        result = {
+            "component": comp,
+            "version": version,
+            "bundle": final,
+            "sha256": sha,
+            "bytes": int(total_size) if total_size.isdigit() else None,
+            "cliPackages": cli_paths,
+            "output": outdir,
+        }
+        self.report["fetch"] = result
+        self.p.note(f"bundle ready: {final}")
+        self.p.note(f"sha256      : {sha}")
+        self.p.note(f"copy the {bundle_name} to the offline machine, then run --mode import")
+        return result
+
+    def build_installer_packages(self) -> Dict[str, Any]:
+        assert self.pre
+        self.step("Resolving public packages")
+        paths = self._download_public(self.args.output or "rivshub-offline")
+        result = {"packages": paths, "arch": self.pre.arch}
+        self.report["installer"] = result
+        self.p.note("download complete")
+        return result
+
+    # -- offline import -----------------------------------------------------
+
+    def _read_bundle_json(self, bundle: str) -> Dict[str, Any]:
+        cp = self.r.run(
+            f"tar -xOf {shlex.quote(bundle)} --wildcards '*/bundle.json' 2>/dev/null",
+            timeout=180,
+        )
+        try:
+            data = extract_json(cp.stdout)
+        except ValueError:
+            raise SkillError(
+                f"{bundle} is not a RivsHub offline bundle (no readable bundle.json)"
+            )
+        if not isinstance(data, dict) or data.get("format") != 1:
+            raise SkillError(f"unsupported bundle format in {bundle}")
+        return data
+
+    def _find_cli_deb(self, bundle: str, target_dir: str) -> str:
+        args = self.args
+        if args.cli_deb:
+            cp = self.r.run(f"test -f {shlex.quote(args.cli_deb)} && echo yes", timeout=30)
+            if cp.stdout.strip() != "yes":
+                raise SkillError(f"--cli-deb {args.cli_deb} does not exist on the target")
+            return args.cli_deb
+        parent = bundle.rsplit("/", 1)[0] or "."
+        cp = self.r.run(
+            f"ls -1 {shlex.quote(parent)}/RivsHub-CLI_*.deb 2>/dev/null | head -1", timeout=30
+        )
+        if cp.stdout.strip():
+            return cp.stdout.strip().splitlines()[0]
+        extract = f"{target_dir.rstrip('/')}/rivshub-cli-extract"
+        self.r.run(
+            f"rm -rf {shlex.quote(extract)} && mkdir -p {shlex.quote(extract)} && "
+            f"tar -xf {shlex.quote(bundle)} -C {shlex.quote(extract)} "
+            "--wildcards 'rivshub-update-*/installer/*.deb' 2>/dev/null || true",
+            timeout=300,
+        )
+        cp = self.r.run(
+            f"find {shlex.quote(extract)} -name 'RivsHub-CLI_*.deb' 2>/dev/null | head -1",
+            timeout=60,
+        )
+        return cp.stdout.strip().splitlines()[0] if cp.stdout.strip() else ""
+
+    def import_bundle(self) -> Dict[str, Any]:
+        assert self.pre
+        args = self.args
+        if bool(args.bundle) == bool(args.bundle_on_target):
+            raise SkillError(
+                "--mode import needs exactly one of --bundle (a file on this machine) "
+                "or --bundle-on-target (a path already on the target)",
+                EXIT_USAGE,
+            )
+        target_dir = args.target_dir or "/tmp"
+        self.r.run(f"mkdir -p {shlex.quote(target_dir)}", timeout=30)
+        uploaded = False
+        sibling_deb = ""
+
+        if args.bundle:
+            self.step("Uploading offline bundle")
+            local = os.path.abspath(args.bundle)
+            if not os.path.isfile(local):
+                raise SkillError(f"bundle not found: {local}")
+            size = os.path.getsize(local)
+            free = self._free_bytes(target_dir)
+            if free is not None and size and free < size * 1.2:
+                raise SkillError(
+                    f"not enough space in {target_dir} on the target: need "
+                    f"~{human_bytes(int(size * 1.2))}, have {human_bytes(free)}"
+                )
+            bundle = f"{target_dir.rstrip('/')}/{os.path.basename(local)}"
+            same = self.r.run(
+                f"test -f {shlex.quote(bundle)} && stat -c %s {shlex.quote(bundle)}", timeout=30
+            )
+            if same.stdout.strip() == str(size):
+                self.p.note(f"{bundle} is already on the target with the same size; skipping upload")
+            else:
+                self.p.update(f"uploading {os.path.basename(local)} ({human_bytes(size)})",
+                              force=True)
+                self.r.upload(local, bundle, self.p)
+                uploaded = True
+            if not args.no_install:
+                local_dir = os.path.dirname(local)
+                try:
+                    names = sorted(
+                        n for n in os.listdir(local_dir)
+                        if n.startswith("RivsHub-CLI_") and n.endswith(".deb")
+                    )
+                except OSError:
+                    names = []
+                if names:
+                    sibling = os.path.join(local_dir, names[0])
+                    sibling_deb = f"{target_dir.rstrip('/')}/{names[0]}"
+                    if os.path.getsize(sibling) != int(
+                        self.r.run(f"stat -c %s {shlex.quote(sibling_deb)} 2>/dev/null", timeout=30).stdout.strip() or 0
+                    ):
+                        self.p.update(f"uploading {names[0]}", force=True)
+                        self.r.upload(sibling, sibling_deb)
+        else:
+            self.step("Using the bundle already on the target")
+            bundle = args.bundle_on_target
+            if not bundle:
+                raise SkillError("--bundle-on-target needs a path")
+            cp = self.r.run(f"test -f {shlex.quote(bundle)} && stat -c %s {shlex.quote(bundle)}",
+                            timeout=30)
+            if cp.returncode != 0:
+                raise SkillError(f"bundle not found on the target: {bundle}")
+            self.p.note(f"{bundle} ({human_bytes(int(cp.stdout.strip() or 0))})")
+
+        info = self._read_bundle_json(bundle)
+        comps = [str(c) for c in (info.get("components") or [])]
+        if args.component not in comps:
+            raise SkillError(
+                f"the bundle contains {', '.join(comps) or 'no components'}, not {args.component}"
+            )
+        bundle_version = str(info.get("version") or "")
+        if args.version and args.version != bundle_version:
+            raise SkillError(
+                f"the bundle carries {args.component} {bundle_version}, not {args.version}"
+            )
+        if bundle_version:
+            args.version = bundle_version
+        self.report["bundle"] = {
+            "path": bundle, "component": args.component, "version": bundle_version,
+        }
+
+        self.step("Preparing the rivshub CLI")
+        if self.pre.rivshub_path:
+            self.p.note(f"rivshub {self.pre.rivshub_version} already installed")
+        else:
+            if args.no_install:
+                raise SkillError("rivshub is not installed and --no-install was given",
+                                 EXIT_PREFLIGHT)
+            deb = sibling_deb or self._find_cli_deb(bundle, target_dir)
+            if not deb:
+                raise SkillError(
+                    "rivshub is not installed and no RivsHub-CLI_*.deb was found next to "
+                    "the bundle or inside it; pass --cli-deb <path on target>"
+                )
+            self.p.update(f"installing {deb.rsplit('/', 1)[-1]}", force=True)
+            pkg_arch = self.r.run(
+                f"dpkg-deb -f {shlex.quote(deb)} Architecture 2>/dev/null", timeout=60
+            ).stdout.strip()
+            sys_arch = self.r.run("dpkg --print-architecture 2>/dev/null", timeout=30).stdout.strip()
+            if pkg_arch and sys_arch and pkg_arch != sys_arch:
+                raise SkillError(
+                    f"the bundled CLI package is {pkg_arch} but the target is {sys_arch}; "
+                    "fetch again for this architecture"
+                )
+            self.install_cli_deb(deb)
+
+        self.step("Importing offline bundle")
+        self.p.update("verifying and loading the bundle (this can take a while)", force=True)
+        sink: List[str] = []
+
+        def feed(line: str) -> None:
+            sink.append(line)
+            self._consume_progress(line)
+
+        rc = self.r.stream(
+            "rivshub update import " + shlex.quote(bundle),
+            feed, timeout=args.download_timeout,
+            on_tick=lambda: self.p.update(force=True),
+        )
+        if rc != 0:
+            raise SkillError(
+                f"`rivshub update import` failed (rc={rc}); the bundle is kept at {bundle}\n"
+                + "\n".join(sink[-30:])[-3000:]
+            )
+        self.p.note("bundle imported and staged")
+
+        self.load_state_catalogs()
+        status_cp = self.r.run("rivshub update status --json", timeout=180)
+        try:
+            self.check = extract_json(status_cp.stdout + "\n" + status_cp.stderr)
+        except ValueError:
+            raise SkillError("could not read `rivshub update status --json` after import")
+        if not isinstance(self.check, dict):
+            raise SkillError("unexpected status output after import")
+        self.force_apply = True
+
+        if uploaded and not args.keep_bundle:
+            self.r.run(f"rm -f {shlex.quote(bundle)}", timeout=300)
+            self.p.note("removed the uploaded bundle (use --keep-bundle to keep it)")
+        result = {"bundle": bundle, "version": bundle_version, "imported": True}
+        self.report["import"] = result
+        return result
+
     # -- orchestration ------------------------------------------------------
 
     def run(self, mode: str) -> int:
         verify_result: Dict[str, Any] = {}
         try:
+            if mode == "installer":
+                self.p = Progress(2)
+                self.discover_minimal()
+                self.build_installer_packages()
+                self.report["finishedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                self.report["ok"] = True
+                self.info("")
+                self.info(
+                    f"RESULT: PACKAGES READY — copy the .deb files from "
+                    f"{self.args.output or 'rivshub-offline'} to the offline machine, "
+                    "install with `sudo dpkg -i RivsHub-CLI_*.deb`, then import an "
+                    "offline bundle"
+                )
+                return EXIT_OK
+            if mode == "fetch":
+                self.p = Progress(6)
+                self.discover()
+                self.ensure_rivshub()
+                self.run_check()
+                self.build_plan()
+                result = self.fetch_bundle()
+                self.report["finishedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                self.report["ok"] = True
+                self.info("")
+                self.info(f"RESULT: BUNDLE READY — {result['bundle']}")
+                self.info(f"        sha256 {result['sha256']}")
+                self.info(f"        next: copy {os.path.basename(result['bundle'])} to the "
+                          "offline machine and run --mode import --bundle <file> --yes")
+                return EXIT_OK
+            if mode == "import":
+                self.p = Progress(7 if self.args.yes else 5)
+                self.discover(need_network=False, require_accel=False)
+                self.import_bundle()
+                self.build_plan()
+                if self.args.yes:
+                    self.apply()
+                    verify_result = self.verify()
+                self.report["finishedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                if verify_result.get("awaitingReboot"):
+                    self.report["ok"] = False
+                    self.report["rebootRequired"] = True
+                    self.info("")
+                    self.info(
+                        f"RESULT: REBOOT REQUIRED — {self.plan.component} {self.plan.target} is "
+                        "installed but needs a reboot; re-run --mode verify after rebooting"
+                    )
+                    return EXIT_REBOOT_REQUIRED
+                self.report["ok"] = True
+                self.info("")
+                if self.args.yes:
+                    self.info(
+                        f"RESULT: OK — offline {self.plan.component} {self.plan.target} "
+                        "imported, applied and verified"
+                    )
+                else:
+                    self.info(
+                        f"RESULT: IMPORTED — {self.plan.component} {self.plan.target} is staged; "
+                        "re-run with --yes to apply it (add --allow-downgrade if this is older "
+                        "than the installed version)"
+                    )
+                return EXIT_OK
+
+            extra = (1 if mode in ("apply", "all") else 0) + (1 if mode in ("verify", "all") else 0)
+            self.p = Progress(4 + extra)
             self.discover()
             self.ensure_rivshub()
             self.run_check()
@@ -1128,20 +2275,33 @@ echo "TAIL_END"
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Upgrade/downgrade an Enrigin machine via RivsHub, over SSH.",
+        description="Upgrade/downgrade an Enrigin machine via RivsHub, or stage an "
+                    "offline bundle on a networked machine and import it on an offline one.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Example: %(prog)s --host 192.0.2.10 --user ubuntu "
-               "--component rivs-sdk --version 1.0.5.2-v1 --mode plan",
+        epilog="Examples:\n"
+               "  %(prog)s --host 192.0.2.10 --user ubuntu --component rivs-sdk "
+               "--version 1.0.5.2-v1 --mode plan\n"
+               "  %(prog)s --host local --component rivs-sdk --version 1.0.5.2-v1 "
+               "--mode fetch --output ./offline\n"
+               "  %(prog)s --host 192.0.2.20 --mode import --bundle ./offline/"
+               "rivshub-update-rivs-sdk-1.0.5.2-v1-x86_64.tar --yes\n",
     )
-    p.add_argument("--host", required=True, help="target IP/hostname")
+    p.add_argument("--host", required=True,
+                   help="target IP/hostname, or 'local' to operate on this machine")
     p.add_argument("--user", default=os.environ.get("USER", "root"), help="SSH user")
     p.add_argument("--port", type=int, default=22)
     p.add_argument("--identity", help="SSH private key")
     p.add_argument("--password", help="SSH password (prefer RIVSHUB_SSH_PASSWORD)")
     p.add_argument("--sudo-password", help="sudo password (prefer RIVSHUB_SUDO_PASSWORD)")
     p.add_argument("--component", default="rivs-sdk", choices=["rivs-sdk", "rivs-driver"])
-    p.add_argument("--version", help="target release version, e.g. 1.0.5.2-v1 (default: recommended)")
-    p.add_argument("--mode", default="plan", choices=["plan", "apply", "verify", "all"])
+    p.add_argument("--version",
+                   help="target release version, e.g. 1.0.6.0-v1 (default: the newest "
+                        "published version; with --mode import: must match the bundle)")
+    p.add_argument("--mode", default="plan",
+                   choices=["plan", "apply", "verify", "all", "fetch", "import", "installer"],
+                   help="plan/apply/verify/all = online; fetch = build an offline bundle; "
+                        "import = load a bundle on the target; installer = download only "
+                        "the public CLI/desktop packages")
     p.add_argument("--allow-downgrade", action="store_true", help="permit installing an older version")
     p.add_argument("--allow-reboot", action="store_true", help="acknowledge that a driver update needs a reboot")
     p.add_argument("--reboot", action="store_true", help="actually reboot the target and wait for it")
@@ -1152,6 +2312,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=7200, help="apply timeout in seconds (default 2h)")
     p.add_argument("--poll-interval", type=int, default=10)
     p.add_argument("--json-out", help="write a machine-readable report to this path")
+    p.add_argument("--output", default="rivshub-offline",
+                   help="fetch/installer output directory (on the machine given by --host)")
+    p.add_argument("--bundle", help="--mode import: offline bundle on this machine (uploaded)")
+    p.add_argument("--bundle-on-target", help="--mode import: bundle path already on the target")
+    p.add_argument("--target-dir", default="/tmp", help="--mode import: upload destination on the target")
+    p.add_argument("--cli-deb", help="--mode import: RivsHub CLI .deb path already on the target")
+    p.add_argument("--no-cli-deb", action="store_true", help="do not download the CLI .deb for the bundle")
+    p.add_argument("--with-desktop", action="store_true", help="also download the RivsHub desktop .deb")
+    p.add_argument("--keep-bundle", action="store_true", help="keep the uploaded bundle after import")
+    p.add_argument("--force", action="store_true", help="overwrite an existing bundle in --output")
+    p.add_argument("--compress", action="store_true",
+                   help="gzip the bundle even for images (slow; layers are already compressed)")
+    p.add_argument("--download-timeout", type=int, default=21600,
+                   help="download/import/upload timeout in seconds (default 6h)")
     return p
 
 
@@ -1161,7 +2335,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sudo_password = args.sudo_password or os.environ.get("RIVSHUB_SUDO_PASSWORD")
     args.sudo_password = sudo_password
     try:
-        remote = Remote(args.host, args.user, args.port, password, args.identity)
+        if args.host.strip().lower() == "local":
+            remote = LocalRemote(args.user)
+        else:
+            remote = Remote(args.host, args.user, args.port, password, args.identity)
     except SkillError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return exc.code

@@ -15,13 +15,13 @@ The skill checks the target first, installs the `rivshub` CLI if it is missing, 
 
 - Controller: `python3`, `ssh`, and `sshpass` when using password authentication.
 - Target: Debian, Ubuntu, UOS or Kylin; x86_64 or aarch64; an Enrigin accelerator; `curl`; `sudo` for non-root users; `docker` with the login user in the `docker` group for `rivs-sdk`.
-- The target must reach `https://rivshub.enrigin.com.cn`.
+- The target must reach `https://rivshub.enrigin.com.cn` for online modes; `import` works fully offline.
 
 Pass the SSH password through `RIVSHUB_SSH_PASSWORD` (preferred) or `--password-file`. Use `--identity` for key authentication. A sudo password is only needed when sudo is not passwordless and the user is not root.
 
 ## Usage
 
-Plan first. This is read-only apart from installing the CLI when it is missing.
+Plan first. This is read-only apart from installing the CLI when it is missing. Omit `--version` to pick the newest published release; the skill reads the live version list at run time and does not rely on the catalog's `recommended` flag, which can lag behind.
 
 ```bash
 python3 scripts/rivshub_release.py \
@@ -51,6 +51,34 @@ python3 scripts/rivshub_release.py \
 `--mode all` runs check, install, plan, apply and verify. Use `--json-out report.json` for a machine-readable report.
 
 The apply job runs detached on the target and is polled by the controller, so an SSH disconnect does not stop a long download.
+
+## Offline machines
+
+Customer machines often cannot reach `rivshub.enrigin.com.cn`. Build a bundle on any machine that has network, an Enrigin card and docker:
+
+```bash
+python3 scripts/rivshub_release.py --host local \
+  --component rivs-sdk --version 1.0.5.2-v1 \
+  --mode fetch --output ./offline
+```
+
+Copy the resulting `rivshub-update-*.tar` and `RivsHub-CLI_*.deb` to the offline machine, then:
+
+```bash
+python3 scripts/rivshub_release.py --host 192.0.2.10 --user admin \
+  --mode import --bundle-on-target /data/rivshub-update-rivs-sdk-1.0.5.2-v1-x86_64.tar \
+  --yes --allow-downgrade
+```
+
+`import` installs the CLI from the bundled deb when needed, runs `rivshub update import` (signature, image ID, tags and layers are verified), applies the release and verifies it. No network access is used. Add `--bundle ./offline/<file>.tar` instead of `--bundle-on-target` to upload it from the controller.
+
+With internet but no accelerator card, `--mode installer` downloads only the public CLI package:
+
+```bash
+python3 scripts/rivshub_release.py --host local --mode installer --output ./offline
+```
+
+`--host local` runs everything on the current machine without SSH. Every mode prints numbered phases and moving details (pull size, layers, `saving image`, `packing`, `uploading`, `installing image into docker`, elapsed time).
 
 ## Install as an agent skill
 

@@ -98,3 +98,57 @@ Real run: `1.0.6.0-v1 -> 1.0.5.2-v1` on a lab machine (Ubuntu 24.04, D10 ×2).
 - Docker access is required for `rivs-sdk`; user must be in the `docker` group.
 - `check --json` warnings go to stderr; JSON is on stdout, but be tolerant of a
   warning prefix when combining streams.
+
+## Offline bundle (verified 2026-12-09)
+
+`rivshub update import <tar|tar.gz>` (executor `importBundleUnlocked`) requires:
+
+- one top-level `rivshub-update-*` directory;
+- `bundle.json`:
+  ```json
+  {"format":1,"kind":"catalog","releaseId":"catalog","component":"rivs-sdk",
+   "components":["rivs-sdk"],"version":"1.0.5.2-v1",
+   "images":{"rivs-sdk":"images/rivs-sdk"}}
+  ```
+- `catalog.json` = the **raw** `state.json → catalogs["rivs-sdk"]` envelope
+  `{manifest, signature, keyId}`. Note: `manifest` is a **JSON string**, not an
+  object, and the signature is over that string — never re-serialize it.
+- `images/<component>/` = the extracted `docker save` tree. Import checks:
+  image config blob == catalog `imageId`, `manifest.json[0].RepoTags.join() ==
+  localName` (here: `all_in_one_x86_image_riversyncle_1_0_5_2:v1`), and the layer
+  list == signed `diffIds` (109 layers for 1.0.5.2).
+- `files/<artifact.path>` for deb/run components (driver), verified by sha256.
+
+Docker 29 with the containerd image store writes an OCI layout (`blobs/sha256/*`,
+`index.json`, `oci-layout`) **plus** a Docker `manifest.json` whose `Config` is
+`blobs/sha256/<imageId>`. That still satisfies the checks above.
+
+Measured on a lab machine: image 27.80 GiB → `docker save | tar -x` 1m20s, plain `tar -cf`
+≈4 min total for the whole fetch (the `.tar` was 29,850,941,440 bytes, only ~342 KB
+more than the extracted tree), sha256 verified. Single-threaded `tar -czf` ran at
+~1 GiB/min (≈25 min for this image) while the layers are already compressed, so
+image bundles are produced as plain `.tar`.
+
+Round-trip test (same machine): `docker rmi` the 1.0.5.2 image, then
+`--mode import --bundle-on-target … --yes --allow-downgrade`:
+`verifying and loading the bundle` → `installing image into docker` → done in ~25 s
+(import streams the tar into `docker load`, no network); apply returned `[]` while
+`docker image inspect` showed ID `sha256:228d0560…`, matching the catalog, and
+`update history` recorded success. `status.current` stayed at 1.0.6.0 because that
+image is still local — the verify logic already accounts for this.
+
+Progress lines from rivshub (`update download`/`apply`):
+`<comp>: pulling <repo> (X.XX GB)`, `<comp>: <layer>: Pull complete|Download complete|
+Already exists`, `<comp>: <pct>%`, `extracting <file>`, `<id>: loading image (X GB)`,
+`<comp>: installing <ver>`, `<comp>: updated to <ver>`.
+
+`rivshub update versions --json` labels an image that is present locally but not
+active as `relation: "installed"` (1.0.5.2 after import). The skill treats that as
+"needs apply" and classifies upgrade/downgrade from the version comparison; only
+`relation: "current"` skips apply.
+
+Public packages (cardless machines): `GET https://rivshub.enrigin.com.cn/api/public/
+downloads` returns `{releaseId, packages:[{component:"cli"|"desktop", version,
+arch:"x86_64", filename, sha256, size, url}]}`. Download, verify sha256 and size,
+rename to the canonical `<filename>`; the CLI deb is `RivsHub-CLI_1.0.2_amd64.deb`
+(x86_64→amd64, aarch64→arm64).
