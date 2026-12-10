@@ -14,7 +14,7 @@ drives `rivshub` on the target. Nothing is installed on the controller.
 | Component | What it actually is | Restart | Needs sudo |
 |---|---|---|---|
 | `rivs-sdk` (default) | `all_in_one_*` docker image, 23–30 GB | none | no |
-| `rivs-driver` | ECU kernel driver + `erml`/`ersmi` debs | **reboot** | yes |
+| `rivs-driver` | ECU kernel driver + `erml`/`ersmi` debs | catalog-dependent (1.0.6.0 reloads in place) | yes |
 
 `rivs-sdk` versions look like `1.0.6.0-v1`, `1.0.5.2-v1`, `1.0.5.1-v1`. The published
 catalog is fetched by `rivshub update check`; registration is automatic when an Enrigin
@@ -33,8 +33,13 @@ Public entry point: <https://rivshub.enrigin.com.cn/download> (`install.sh`, des
   staging machine for `fetch`). `import` needs no network and no accelerator.
 
 Pass the SSH password through `RIVSHUB_SSH_PASSWORD` (preferred) or `--password-file`.
-Use `--identity` when key auth works. For drivers, also provide the sudo password
-(`--sudo-password`/`RIVSHUB_SUDO_PASSWORD`) unless sudo is passwordless or the user is root.
+Use `--identity` when key auth works. For drivers, the install step needs **sudo**
+(rivshub itself escalates when it runs the driver package installer). Provide the
+sudo password (`--sudo-password`/`RIVSHUB_SUDO_PASSWORD`) unless sudo is passwordless
+or the user is root; if none is supplied and the skill is run in a terminal, it
+**prompts for the password on the controlling TTY**. In a non-interactive run
+(agent/captured output) it stops before applying and asks for the env var rather than
+letting sudo hang on its prompt.
 
 ## Workflow
 
@@ -54,10 +59,13 @@ versions, whether the target version is installable here (compat/blockers/requir
 the download size, free disk, and the exact action. It installs the CLI only if it is
 missing (still read-only w.r.t. the release). Show the plan to the user.
 
-Omit `--version` to install the **newest published version**. The skill computes
-this from the live version list at run time (1.0.6.0-v1 at the time of writing), so
-a newly published release becomes the default without a code change. Do not rely on
-the catalog's `recommended` flag: it can lag behind and select an older release.
+Omit `--version` to install the **newest published version that this machine can
+actually install** (no `blockers`). The skill computes this from the live version
+list at run time, so a newly published release becomes the default without a code
+change. If a newer release is blocked here (for example SDK 1.0.6.0 needs
+`rivs-driver >= 1.0.6.0`), the plan warns and uses the newest installable one; pass
+`--version` explicitly to see the blocker as an error instead. Do not rely on the
+catalog's `recommended` flag: it can lag behind and select an older release.
 
 ### 2. Apply
 
@@ -180,6 +188,10 @@ is rewritten in place; when output is captured it is emitted as throttled plain 
 
 - **Never** run the whole `rivshub` command with `sudo`; it uses the user's
   `~/.config/RivsHub` state and only escalates for the package-install step.
+  A driver apply therefore still needs a sudo password: supply it via
+  `--sudo-password`/`RIVSHUB_SUDO_PASSWORD`, or let the skill prompt for it on
+  the terminal. The password is only typed into sudo's TTY prompt — it is not put
+  on a command line, written to disk, or included in the report.
 - Show the plan before applying. Ask the user explicitly before a **downgrade**, a
   **driver update**, or anything that needs a **reboot**. Upgrades of `rivs-sdk` are
   non-disruptive to running containers and may proceed after the plan is shown.
@@ -191,10 +203,17 @@ is rewritten in place; when output is captured it is emitted as throttled plain 
 
 ## Known quirks
 
-- `rivshub update check --json` may print `ignoring the rivs-driver version list:
-  invalid version list: rivs-driver: bad downloads` on stderr. The `rivs-driver`
-  catalog can be absent from the external channel; `rivs-sdk` still works. Treat
-  driver as unavailable (action `local-only`) instead of retrying forever.
+- **Driver catalog now parses (server fix, 2026-12-10).** Until then the server sent a
+  `downloads` array (`format: "run"`) at the version level, which CLI 1.0.2 rejects with
+  `invalid version list: rivs-driver: bad downloads`, dropping the whole list (so
+  `versions/download/apply` for the driver exited rc=2). The server now nests
+  `install`/`artifacts`/`compat` under `component`, and the same CLI 1.0.2 lists and
+  updates the driver normally. If `bad downloads` reappears it is a server schema
+  regression: do not retry; install the driver from its `RivsDriver_<version>_deb_amd64.run`
+  manually (see references) and report it.
+- Driver version numbering differs from the catalog: catalog `1.0.6.0` installs driver
+  `1.1.0.7` (an installed 1.1.0.7 is **not** ahead of 1.0.6.0), and catalog `1.0.5.2`
+  ships `1.0.5.1`. Never compare `/sys/module/enrigin/version` with a catalog version.
 - `rivs-sdk` current version is detected from the docker image, so a pre-existing
   image (e.g. copied from another machine) is recognized without download.
 - **Downgrade installs the older image alongside the newest one.** The newer image is
@@ -205,8 +224,11 @@ is rewritten in place; when output is captured it is emitted as throttled plain 
 - `apply` on an already-current version prints `[]` and exits 0 (idempotent).
 - Keep at least ~1.1× the image size free on the **docker root** (`docker info`
   → `Docker Root Dir`), not necessarily `/`.
-- After a driver update the component stays `awaiting-restart` until reboot; run
-  `rivshub update apply --component rivs-driver` once after reboot to finalize.
+- After a driver update, behavior follows the catalog's `install.restart`. The 1.0.6.0
+  catalog says `none`; the run installer unloads/reloads the module in place and
+  replaces `erml`/`ersmi` (verified 1.1.0.7 ↔ 1.0.5.1, no reboot). If a catalog says
+  `system`, the component stays `awaiting-restart`; run
+  `rivshub update apply --component rivs-driver` once after rebooting.
 
 ## Troubleshooting
 
@@ -214,6 +236,6 @@ is rewritten in place; when output is captured it is emitted as throttled plain 
 |---|---|
 | `onlineAccess.eligible=false` | No Enrigin accelerator detected; online updates need a card. Offline: `rivshub update import <bundle.tar>` then apply. |
 | `permission denied ... docker.sock` | Add the user to the `docker` group and re-login. |
-| `rivs-driver has no version list` | External driver catalog unavailable; use `rivs-sdk`, or import an offline bundle. |
+| `rivs-driver has no version list` / `bad downloads` | Was a server schema bug, fixed 2026-12-10 (CLI 1.0.2 parses the driver list now). If it reappears, install the `.run` package manually (see references) and report the regression instead of retrying. |
 | Download stalls | The detached job keeps running: check `/tmp/rivshub-apply.{log,err,rc}` on the target. |
 | Port 22 refused after reboot | Wait for the host; do not retry in a tight loop. |

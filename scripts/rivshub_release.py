@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import json
 import os
 import pty
@@ -278,7 +279,8 @@ class Remote:
         )
         assert proc.stdin and proc.stdout
         output: List[str] = []
-        sent = False
+        sent = 0
+        last_sent = 0.0
         deadline = time.time() + timeout
         prompt_re = re.compile(r"\[sudo\] password|sudo.*password|密码|Password:", re.I)
         while True:
@@ -293,10 +295,16 @@ class Remote:
             if echo:
                 sys.stderr.write(text)
                 sys.stderr.flush()
-            if secret and not sent and prompt_re.search(text):
+            now = time.time()
+            # A driver apply can invoke sudo more than once (module unload,
+            # package install); answer each prompt, but not output that merely
+            # mentions "password".
+            if (secret and sent < 5 and prompt_re.search(text[-400:])
+                    and now - last_sent > 1.0):
                 proc.stdin.write((secret + "\n").encode())
                 proc.stdin.flush()
-                sent = True
+                sent += 1
+                last_sent = now
         rc = proc.wait()
         return rc, "".join(output)
 
@@ -474,7 +482,8 @@ class LocalRemote:
         )
         os.close(slave)
         output: List[str] = []
-        sent = False
+        sent = 0
+        last_sent = 0.0
         deadline = time.time() + timeout
         prompt_re = re.compile(r"\[sudo\] password|sudo.*password|密码|Password:", re.I)
         try:
@@ -498,9 +507,12 @@ class LocalRemote:
                 if echo:
                     sys.stderr.write(text)
                     sys.stderr.flush()
-                if secret and not sent and prompt_re.search(text):
+                now = time.time()
+                if (secret and sent < 5 and prompt_re.search(text[-400:])
+                        and now - last_sent > 1.0):
                     os.write(master, (secret + "\n").encode())
-                    sent = True
+                    sent += 1
+                    last_sent = now
         finally:
             try:
                 os.close(master)
@@ -599,6 +611,41 @@ class RivsHubRelease:
 
     def step(self, title: str) -> None:
         self.p.step(title)
+
+    # -- sudo credentials ---------------------------------------------------
+
+    def sudo_password(self, reason: str) -> str:
+        """Return the sudo password, prompting the operator when it is missing.
+
+        Only called once preflight has established that sudo is needed (the user
+        is neither root nor passwordless). Running the tool in a terminal asks
+        for the password on the controlling TTY; in a captured/non-interactive
+        session there is nothing to ask on, so fail instead of letting sudo
+        hang on its prompt.
+        """
+        if self.args.sudo_password:
+            return self.args.sudo_password
+        target = f"{self.args.user}@{self.r.host}"
+        if not sys.stdin.isatty():
+            raise SkillError(
+                f"{reason} needs sudo, but no password was supplied and this is not "
+                "an interactive terminal. Set RIVSHUB_SUDO_PASSWORD or pass "
+                "--sudo-password (an empty password is not accepted).",
+                EXIT_PREFLIGHT,
+            )
+        try:
+            pw = getpass.getpass(f"sudo password for {target} ({reason}): ")
+        except (EOFError, KeyboardInterrupt, OSError):
+            pw = ""
+        if not pw:
+            raise SkillError(
+                f"{reason} needs sudo, but no password was supplied and no terminal "
+                "is available. Set RIVSHUB_SUDO_PASSWORD or pass --sudo-password "
+                "(an empty password is not accepted).",
+                EXIT_PREFLIGHT,
+            )
+        self.args.sudo_password = pw
+        return pw
 
     # -- 1. discovery -------------------------------------------------------
 
@@ -768,15 +815,16 @@ echo "images_end"
             return
         if self.args.no_install:
             raise SkillError("rivshub is not installed and --no-install was given", EXIT_PREFLIGHT)
-        if not (pre.is_root or pre.sudo_passwordless or self.args.sudo_password):
-            missing = "" if pre.sudo_path else " (sudo is not installed on the target)"
-            raise SkillError(
-                "rivshub is missing and installing it needs sudo; provide "
-                "--sudo-password/RIVSHUB_SUDO_PASSWORD or configure passwordless sudo"
-                + missing,
-                EXIT_PREFLIGHT,
-            )
-        sudo_pw = self.args.sudo_password
+        if not (pre.is_root or pre.sudo_passwordless):
+            if not pre.sudo_path:
+                raise SkillError(
+                    "rivshub is missing and installing it needs sudo, but sudo is "
+                    "not installed on the target",
+                    EXIT_PREFLIGHT,
+                )
+            sudo_pw = self.sudo_password("install the rivshub CLI")
+        else:
+            sudo_pw = self.args.sudo_password
         self.p.update("downloading the rivshub installer", force=True)
         download = f"""
 set -e
@@ -826,14 +874,9 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             cmd = "dpkg -i " + shlex.quote(deb_path)
         elif pre.sudo_passwordless:
             cmd = "sudo -n env DEBIAN_FRONTEND=noninteractive dpkg -i " + shlex.quote(deb_path)
-        elif self.args.sudo_password:
-            cmd = "sudo env DEBIAN_FRONTEND=noninteractive dpkg -i " + shlex.quote(deb_path)
         else:
-            raise SkillError(
-                "installing rivshub from the bundle needs sudo; provide "
-                "--sudo-password/RIVSHUB_SUDO_PASSWORD or configure passwordless sudo",
-                EXIT_PREFLIGHT,
-            )
+            self.sudo_password("install the rivshub CLI package")
+            cmd = "sudo env DEBIAN_FRONTEND=noninteractive dpkg -i " + shlex.quote(deb_path)
         env_prefix = "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a\n"
         needs_tty = not pre.is_root and not pre.sudo_passwordless
         if needs_tty:
@@ -855,6 +898,9 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
         self.step("Registration and release check")
         cp = self.r.run("rivshub update check --json", timeout=240)
         combined = (cp.stdout or "") + "\n" + (cp.stderr or "")
+        # `check` drops version lists it cannot verify; keep the warnings so a
+        # failed `update versions` can explain why (driver "bad downloads").
+        self.check_text = combined
         try:
             data = extract_json(combined)
         except ValueError:
@@ -950,6 +996,30 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 if "version list" in line.lower() or "bad downloads" in line.lower()
             ]
             detail = interesting[0] if interesting else (lines[0] if lines else "")
+            combined = (cp.stdout + "\n" + cp.stderr).lower()
+            check_text = (getattr(self, "check_text", "") or "").lower()
+            if "bad downloads" in combined or "bad downloads" in check_text:
+                known = next(
+                    (line.strip() for line in (getattr(self, "check_text", "") or "").splitlines()
+                     if "bad downloads" in line.lower()),
+                    "",
+                )
+                if known:
+                    detail = known
+                # The driver catalog was fixed server-side on 2026-12-10; this
+                # error means the server regressed to the schema CLI 1.0.2
+                # rejects (version-level `downloads` with format "run").
+                raise SkillError(
+                    f"{self.args.component} is published, but this rivshub CLI cannot "
+                    f"parse its version list"
+                    + (f": {detail}" if detail else "")
+                    + "\nThe server's rivs-driver catalog has regressed to a schema "
+                      "RivsHub CLI 1.0.2 rejects (version-level `downloads` with format "
+                      "`run`); `update versions`, `update download`, `update apply` and "
+                      "`update import` all fail on it. Do not retry. Install the driver "
+                      "from its RivsDriver_<version>_deb_amd64.run package manually "
+                      "(see references/rivshub-notes.md) and report the regression."
+                )
             raise SkillError(
                 f"{self.args.component} has no installable version list on this machine"
                 + (f": {detail}" if detail else "")
@@ -984,6 +1054,7 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             raise SkillError("version catalog is empty")
 
         requested = self.args.version
+        newer_blocked: List[Dict[str, Any]] = []
         if requested:
             exact = [v for v in versions if v.get("version") == requested]
             if not exact:
@@ -999,20 +1070,30 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
                 )
             chosen = exact[0]
         else:
-            # Default to the newest published version. The catalog's own
-            # "recommended" flag can lag (a colleague's machine defaulted to
-            # 1.0.5.3 while 1.0.6.0 was published); if the newest is blocked the
-            # plan below says why, instead of silently picking an older release.
+            # Default to the newest published version this machine can actually
+            # install (no blockers). The catalog's own "recommended" flag is
+            # still not trusted (it can lag behind a newly published release),
+            # but a blocked version is machine-specific: prefer the newest that
+            # is installable, and fall back to the newest overall when every
+            # release is blocked so the error can explain why.
             pool = [v for v in versions
                     if str(v.get("status") or "published") == "published"] or versions
+            installable = [v for v in pool if not (v.get("blockers") or [])]
+            if installable:
+                pool = installable
             chosen = max(pool, key=lambda v: (
                 version_key(v.get("version", "0")),
                 str(v.get("publishedAt") or ""),
             ))
+            newer_blocked = [v for v in versions
+                             if compare_versions(v.get("version", "0"),
+                                                 chosen.get("version", "0")) > 0
+                             and (v.get("blockers") or [])]
         target = chosen["version"]
         meta = self._catalog_meta(target)
 
         relation = chosen.get("relation")
+        local_present = relation == "installed"
         if relation == "installed":
             # rivshub means "these image layers are present locally but not
             # active". Applying still tags/activates it, so classify by version
@@ -1043,9 +1124,24 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             downloads = meta.get("downloads") or []
             if downloads:
                 size = sum(int(d.get("size") or 0) for d in downloads)
+            elif isinstance(meta.get("artifacts"), dict):
+                # Driver catalogs nest the package under artifacts.any.
+                size = sum(int(a.get("size") or 0)
+                           for a in meta["artifacts"].values() if isinstance(a, dict))
         free = self.pre.docker_free if self.args.component == "rivs-sdk" else None
 
         warnings: List[str] = []
+        if newer_blocked:
+            why = []
+            for v in newer_blocked:
+                for b in v.get("blockers") or []:
+                    why.append(b.get("message") if isinstance(b, dict) else str(b))
+            warnings.append(
+                "using the newest installable version; newer "
+                + ", ".join(v.get("version", "?") for v in newer_blocked)
+                + " cannot be installed here"
+                + (": " + "; ".join(filter(None, why)) if why else "")
+            )
         if blockers:
             raise SkillError(
                 f"{target} cannot be installed on this machine: " + "; ".join(map(str, blockers))
@@ -1117,11 +1213,22 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
         self.info(f"target      : {plan.target}  ({plan.relation})")
         if plan.relation == "current":
             self.info("download    : not needed (already present locally)")
+        elif local_present:
+            self.info("download    : not needed (image layers already present; "
+                      "apply will activate it)")
         elif plan.size:
             self.info(f"download    : {human_bytes(plan.size)}")
         if plan.requires:
             self.info(f"requires    : " + ", ".join(f"{k} {v}" for k, v in plan.requires.items()))
         self.info(f"restart     : {plan.restart}")
+        if self.args.component == "rivs-driver":
+            if self.pre and self.pre.is_root:
+                self.info("sudo        : not needed (user is root)")
+            elif self.pre and self.pre.sudo_passwordless:
+                self.info("sudo        : passwordless")
+            else:
+                self.info("sudo        : password required (prompted, or via "
+                          "RIVSHUB_SUDO_PASSWORD)")
         if plan.image:
             self.info(f"image       : {plan.image.get('localName')}  {plan.image.get('imageId')}")
         for w in plan.warnings:
@@ -1212,6 +1319,10 @@ curl -fsSL --retry 3 --connect-timeout 20 -o /tmp/rivshub-install.sh {INSTALL_SH
             and not self.pre.is_root
             and not self.pre.sudo_passwordless
         )
+        if use_tty and not self.args.sudo_password:
+            # rivshub escalates itself to install the driver package; answer its
+            # sudo prompt with a password from the operator or the environment.
+            self.sudo_password(f"apply {self.plan.component} {self.plan.target}")
         if use_tty:
             rc, out = self.r.run_tty(cmd, self.args.sudo_password, self.args.timeout)
             self.report["apply"] = {"rc": rc, "outputTail": out[-4000:]}
@@ -1466,8 +1577,8 @@ echo "TAIL_END"
     def _reboot_and_wait(self, timeout: int = 900) -> bool:
         assert self.pre
         boot_id = self.r.run("cat /proc/sys/kernel/random/boot_id 2>/dev/null", timeout=20).stdout.strip()
-        if not (self.pre.is_root or self.pre.sudo_passwordless or self.args.sudo_password):
-            raise SkillError("reboot requested but no sudo credentials are available")
+        if not (self.pre.is_root or self.pre.sudo_passwordless):
+            self.sudo_password("reboot the target")
         self.warn("rebooting the target now")
         if self.pre.is_root:
             self.r.run_script(
@@ -2129,9 +2240,19 @@ echo STARTED
             on_tick=lambda: self.p.update(force=True),
         )
         if rc != 0:
+            tail = "\n".join(sink[-30:])
+            if "bad downloads" in tail.lower():
+                raise SkillError(
+                    "`rivshub update import` rejected the bundle: the server's "
+                    "rivs-driver version list regressed to a schema this CLI (1.0.2) "
+                    "cannot parse (`invalid version list: rivs-driver: bad downloads`). "
+                    "Install the driver from its RivsDriver_<version>_deb_amd64.run "
+                    "package manually instead and report the server regression.\n"
+                    + tail[-2000:]
+                )
             raise SkillError(
                 f"`rivshub update import` failed (rc={rc}); the bundle is kept at {bundle}\n"
-                + "\n".join(sink[-30:])[-3000:]
+                + tail[-3000:]
             )
         self.p.note("bundle imported and staged")
 

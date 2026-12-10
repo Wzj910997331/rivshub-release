@@ -9,7 +9,7 @@ The skill checks the target first, installs the `rivshub` CLI if it is missing, 
 | Component | What it is | Restart | sudo |
 |---|---|---|---|
 | `rivs-sdk` (default) | `all_in_one_*` docker image, 23–30 GB | none | no |
-| `rivs-driver` | ECU kernel driver and `erml`/`ersmi` packages | reboot | yes |
+| `rivs-driver` | ECU kernel driver and `erml`/`ersmi` packages | catalog-dependent (1.0.6.0 reloads the module in place) | yes |
 
 ## Requirements
 
@@ -17,11 +17,11 @@ The skill checks the target first, installs the `rivshub` CLI if it is missing, 
 - Target: Debian, Ubuntu, UOS or Kylin; x86_64 or aarch64; an Enrigin accelerator; `curl`; `sudo` for non-root users; `docker` with the login user in the `docker` group for `rivs-sdk`.
 - The target must reach `https://rivshub.enrigin.com.cn` for online modes; `import` works fully offline.
 
-Pass the SSH password through `RIVSHUB_SSH_PASSWORD` (preferred) or `--password-file`. Use `--identity` for key authentication. A sudo password is only needed when sudo is not passwordless and the user is not root.
+Pass the SSH password through `RIVSHUB_SSH_PASSWORD` (preferred) or `--password-file`. Use `--identity` for key authentication. Driver installs need sudo: supply the password via `--sudo-password`/`RIVSHUB_SUDO_PASSWORD`, or let the skill prompt for it when run in a terminal. In a non-interactive run without a password it stops before applying instead of letting sudo hang on its prompt.
 
 ## Usage
 
-Plan first. This is read-only apart from installing the CLI when it is missing. Omit `--version` to pick the newest published release; the skill reads the live version list at run time and does not rely on the catalog's `recommended` flag, which can lag behind.
+Plan first. This is read-only apart from installing the CLI when it is missing. Omit `--version` to pick the newest published release that this machine can install (no blockers). The skill reads the live version list at run time and does not rely on the catalog's `recommended` flag, which can lag behind; if a newer release is blocked here it warns and uses the newest installable one.
 
 ```bash
 python3 scripts/rivshub_release.py \
@@ -48,6 +48,15 @@ python3 scripts/rivshub_release.py \
   --mode verify
 ```
 
+Driver updates need sudo and `--allow-reboot` to acknowledge the catalog's restart policy. The 1.0.6.0 catalog installs in place, so no reboot happens unless `--reboot` is also given:
+
+```bash
+python3 scripts/rivshub_release.py \
+  --host 192.0.2.10 --user ubuntu \
+  --component rivs-driver --version 1.0.6.0 \
+  --mode apply --allow-reboot --yes
+```
+
 `--mode all` runs check, install, plan, apply and verify. Use `--json-out report.json` for a machine-readable report.
 
 The apply job runs detached on the target and is polled by the controller, so an SSH disconnect does not stop a long download.
@@ -65,7 +74,7 @@ python3 scripts/rivshub_release.py --host local \
 Copy the resulting `rivshub-update-*.tar` and `RivsHub-CLI_*.deb` to the offline machine, then:
 
 ```bash
-python3 scripts/rivshub_release.py --host 192.0.2.10 --user admin \
+python3 scripts/rivshub_release.py --host 192.0.2.10 --user ubuntu \
   --mode import --bundle-on-target /data/rivshub-update-rivs-sdk-1.0.5.2-v1-x86_64.tar \
   --yes --allow-downgrade
 ```
@@ -93,9 +102,9 @@ The skill entry point is `SKILL.md`; the orchestrator is `scripts/rivshub_releas
 ## Safety
 
 - Show the plan before applying. Downgrades, driver updates and reboots need explicit user confirmation.
-- The skill does not run the whole `rivshub` command with sudo. It only escalates for package installation and, when requested, reboot.
+- The skill does not run the whole `rivshub` command with sudo. It only escalates for package installation and, when requested, reboot. The driver installer's sudo prompt is answered from `--sudo-password`/`RIVSHUB_SUDO_PASSWORD` or, in a terminal, by prompting the operator.
 - It does not stop customer containers or processes. `--stop-workloads` is limited to ModelHub instances and must be requested by the user.
-- Passwords come from environment variables, a password file or an SSH agent. They are not stored in the skill.
+- Passwords come from environment variables, a password file, an SSH agent, or an interactive prompt. They are not stored in the skill, put on a command line, or written to the report.
 
 ## Layout
 
